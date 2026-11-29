@@ -131,9 +131,22 @@ def test_foreign_job_is_not_disclosed_and_non_admin_is_denied(job_env):
     csrf = login(e["client_a"], e["ua"])
     created = e["client_a"].post("/api/school/jobs", json={"resources": ["classes"]},
         headers={"X-CSRF-Token": csrf, "Idempotency-Key": "tenant-a-job-0004"})
+    assert created.status_code == 202
     login(e["client_b"], e["ub"])
+
+    # A foreign job, a missing job, and a foreign job with a forged tenant
+    # selector must be indistinguishable to the caller. The tenant is always
+    # derived from the authenticated session, never from the query string.
     foreign = e["client_b"].get("/api/school/jobs/" + created.get_json()["id"])
-    assert foreign.status_code == 404
+    missing = e["client_b"].get("/api/school/jobs/not-a-real-job-id")
+    forged_selector = e["client_b"].get(
+        "/api/school/jobs/" + created.get_json()["id"],
+        query_string={"institution_id": e["a"]},
+    )
+    assert foreign.status_code == missing.status_code == forged_selector.status_code == 404
+    assert foreign.get_json() == missing.get_json() == forged_selector.get_json()
+    assert missing.get_json() == {"error": "job_not_found"}
+
     csrf_c = login(e["client_c"], e["uc"])
     # A principal/coordinator role without manage_institution cannot read
     # another user's job result even though the job belongs to the same tenant.
