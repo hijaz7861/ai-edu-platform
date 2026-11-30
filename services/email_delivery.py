@@ -32,12 +32,16 @@ def _settings():
         raise EmailDeliveryNotConfigured("invitation_email_not_configured")
     if any(ch in username or ch in sender for ch in "\r\n") or not _EMAIL_RE.fullmatch(sender):
         raise EmailDeliveryNotConfigured("invitation_email_not_configured")
-    parsed = urlsplit(base_url)
+    try:
+        parsed = urlsplit(base_url)
+        parsed.port  # Force urllib to validate a supplied port.
+    except ValueError:
+        raise EmailDeliveryNotConfigured("invitation_email_not_configured") from None
     if (
         parsed.scheme.lower() != "https" or not parsed.netloc
         or parsed.username is not None or parsed.password is not None
         or parsed.query or parsed.fragment
-        or any(ch in base_url for ch in "\r\n")
+        or any(ch in base_url for ch in "\\r\\n")
     ):
         raise EmailDeliveryNotConfigured("invitation_email_not_configured")
 
@@ -52,12 +56,22 @@ def _settings():
     ):
         raise EmailDeliveryNotConfigured("invitation_email_not_configured")
     try:
-        parsed.port  # Force urllib to validate a supplied port.
         address = ipaddress.ip_address(hostname)
     except ValueError:
-        if ":" in hostname:
+        try:
+            ascii_hostname = hostname.encode("idna").decode("ascii")
+        except UnicodeError:
             raise EmailDeliveryNotConfigured("invitation_email_not_configured") from None
-        if "." not in hostname:
+        labels = ascii_hostname.split(".")
+        if (
+            len(labels) < 2
+            or any(
+                not label or len(label) > 63
+                or label.startswith("-") or label.endswith("-")
+                or re.fullmatch(r"[a-z0-9-]+", label) is None
+                for label in labels
+            )
+        ):
             raise EmailDeliveryNotConfigured("invitation_email_not_configured")
     else:
         if not address.is_global:
