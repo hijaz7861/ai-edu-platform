@@ -20,7 +20,7 @@ from services.licensing import feature_allowed
 from services.login_throttle import clear_failures, is_locked, record_failure
 from services.api_rate_limit import allow_request
 from services.security_audit import append_security_event
-from services import identity
+from services import identity, email_delivery, teacher_invitations
 from services.tenant_jobs import (
     enqueue_job, get_tenant_job, JobAuthorizationError, JobEntitlementError,
     IdempotencyConflict, tenant_job_entitlements_allowed,
@@ -72,6 +72,8 @@ def add_security_headers(response):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+    if request.path == "/school/accept-invitation":
+        response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
@@ -207,6 +209,7 @@ _SCHOOL_API_ROUTE_METHODS = frozenset({
     ("school_teacher_create_leave_request", "POST"),
     ("school_revoke_teacher_identity", "POST"),
     ("school_create_teacher_identity", "POST"),
+    ("school_create_teacher_invitation", "POST"),
     ("school_classes", "GET"),
     ("school_create_class", "POST"),
     ("school_question_banks", "GET"),
@@ -233,6 +236,7 @@ _SCHOOL_ROUTE_PERMISSION_REQUIREMENTS = {
     ("school_teacher_create_leave_request", "POST"): frozenset({"self_leave_request"}),
     ("school_revoke_teacher_identity", "POST"): frozenset({"manage_users"}),
     ("school_create_teacher_identity", "POST"): frozenset({"manage_users"}),
+    ("school_create_teacher_invitation", "POST"): frozenset({"manage_users"}),
     ("school_classes", "GET"): frozenset({"manage_institution", "view_all_reports", "manage_curriculum"}),
     ("school_create_class", "POST"): frozenset({"manage_institution"}),
     ("school_question_banks", "GET"): frozenset({"manage_institution", "manage_curriculum", "verify_questions"}),
@@ -266,6 +270,7 @@ _ROUTE_ACCESS_POLICIES = {
     "login": ("public", frozenset({"POST"})),
     "school_login": ("public", frozenset({"POST"})),
     "school_dashboard": ("public", frozenset({"GET"})),
+    "school_accept_invitation": ("public", frozenset({"GET", "POST"})),
     "health": ("public", frozenset({"GET"})),
     "api_status": ("public", frozenset({"GET"})),
     "logout": ("authenticated", frozenset({"POST"})),
@@ -277,6 +282,7 @@ _ROUTE_ACCESS_POLICIES = {
     "school_teacher_create_leave_request": ("school_user", frozenset({"POST"})),
     "school_revoke_teacher_identity": ("school_user", frozenset({"POST"})),
     "school_create_teacher_identity": ("school_user", frozenset({"POST"})),
+    "school_create_teacher_invitation": ("school_user", frozenset({"POST"})),
     "school_classes": ("school_user", frozenset({"GET"})),
     "school_create_class": ("school_user", frozenset({"POST"})),
     "school_question_banks": ("school_user", frozenset({"GET"})),
@@ -343,7 +349,7 @@ def enforce_api_security():
     production_mode = os.environ.get("APP_ENV", "").strip().lower() == "production"
     legacy_mode = (not production_mode) and os.environ.get("REQUIRE_API_AUTH", "1").strip() != "1"
     is_api_route = request.path.startswith("/api/")
-    public_routes = {"/", "/auth/login", "/auth/school-login", "/school", "/health", "/api/status"}
+    public_routes = {"/", "/auth/login", "/auth/school-login", "/school", "/school/accept-invitation", "/health", "/api/status"}
     is_public_route = (
         request.path in public_routes
         or request.path.startswith("/static/")
@@ -362,10 +368,13 @@ def enforce_api_security():
     rate_limit_candidate = (
         is_api_route or request.path.startswith(_PROTECTED_API_PREFIXES)
     )
-    if must_protect and rate_limit_enabled and rate_limit_candidate and not allow_request(
+    invitation_accept_path = request.path == "/school/accept-invitation"
+    if rate_limit_enabled and (
+        (must_protect and rate_limit_candidate) or invitation_accept_path
+    ) and not allow_request(
         get_db(),
         _api_rate_key(),
-        limit=int(app.config.get("API_RATE_LIMIT_PER_MINUTE", 120)),
+        limit=10 if invitation_accept_path else int(app.config.get("API_RATE_LIMIT_PER_MINUTE", 120)),
     ):
         response = jsonify({"error": "rate_limit_exceeded"})
         response.headers["Retry-After"] = "60"
@@ -421,7 +430,7 @@ def enforce_api_security():
     if session.get("user") and session.get("role") != "platform_admin":
         # Unknown/retired roles may reach only authentication and health
         # endpoints. In particular, do not render the platform dashboard.
-        safe_session_routes = {"/auth/login", "/auth/school-login", "/health", "/api/status"}
+        safe_session_routes = {"/auth/login", "/auth/school-login", "/school/accept-invitation", "/health", "/api/status"}
         if request.path in safe_session_routes or request.path.startswith("/static/"):
             return None
         return jsonify({"error": "platform_admin_required"}), 403
@@ -1263,7 +1272,9 @@ def school_get_job(job_id):
 
 @app.post("/api/school/teacher-identities")
 def school_create_teacher_identity():
-    """Let an authorized institution admin provision only a same-tenant Teacher Portal identity."""
+    """Development-only legacy direct-password provisioning; production requires email invitation."""
+    if os.environ.get("APP_ENV", "").strip().lower() == "production":
+        return err("teacher_invitation_required", 410)
     body = request.get_json(silent=True)
     if body is None:
         if request.data:
@@ -1306,12 +1317,178 @@ def school_create_teacher_identity():
         return err("teacher_identity_provisioning_failed", 500)
     return jsonify(created), 201
 
+
+@app.post("/api/school/teacher-invitations")
+def school_create_teacher_invitation():
+    """Create a tenant-bound Teacher Portal invitation and deliver it over authenticated SMTP."""
+    body = request.get_json(silent=True)
+    if body is None:
+        if request.data:
+            return err("invalid_json", 400)
+        body = {}
+    if not isinstance(body, dict) or set(body) - {"email", "teacher_id"}:
+        return err("unsupported_payload", 400)
+    if not {"email", "teacher_id"}.issubset(body):
+        return err("required_fields_missing", 400)
+    if not email_delivery.is_configured():
+        return err("invitation_delivery_unavailable", 503)
+    try:
+        ttl_hours = int(os.environ.get("SCHOOL_INVITATION_TTL_HOURS", "48"))
+    except (TypeError, ValueError):
+        return err("invitation_delivery_unavailable", 503)
+    if not 1 <= ttl_hours <= 168:
+        return err("invitation_delivery_unavailable", 503)
+
+    institution_id = session.get("institution_id")
+    actor_id = session.get("user_id")
+    try:
+        result = teacher_invitations.create_teacher_invitation(
+            get_db(), email=body.get("email"), teacher_id=body.get("teacher_id"),
+            institution_id=institution_id, actor_id=actor_id,
+            idempotency_key=request.headers.get("Idempotency-Key"), ttl_hours=ttl_hours,
+        )
+    except teacher_invitations.InvitationAuthorizationError as exc:
+        if str(exc) == "active_tenant_identity_required":
+            return err("school_identity_inactive", 401)
+        return err("permission_denied", 403)
+    except teacher_invitations.InvitationNotFound:
+        return err("teacher_identity_not_found", 404)
+    except teacher_invitations.InvitationIdempotencyConflict:
+        return err("idempotency_key_conflict", 409)
+    except teacher_invitations.InvitationConflict:
+        return err("teacher_invitation_conflict", 409)
+    except teacher_invitations.InvitationAuditError:
+        app.logger.error("Teacher invitation audit persistence failed")
+        return err("teacher_invitation_failed", 500)
+    except ValueError as exc:
+        return err(str(exc), 400)
+    except Exception:
+        app.logger.exception("Failed to create Teacher Portal invitation")
+        return err("teacher_invitation_failed", 500)
+
+    if result["send_required"]:
+        try:
+            invitation_url = email_delivery.build_invitation_url(result["token"])
+            email_delivery.send_teacher_invitation_email(
+                result["email"], invitation_url, result["expires_at"]
+            )
+        except Exception as exc:
+            try:
+                teacher_invitations.mark_invitation_delivery_failed(
+                    get_db(), invitation_id=result["invitation_id"],
+                    institution_id=institution_id, actor_id=actor_id,
+                )
+            except Exception as cleanup_exc:
+                app.logger.error(
+                    "Could not revoke undelivered invitation id=%s error_type=%s",
+                    result["invitation_id"], type(cleanup_exc).__name__,
+                )
+            app.logger.error(
+                "Teacher invitation delivery failed id=%s error_type=%s",
+                result["invitation_id"], type(exc).__name__,
+            )
+            return err("invitation_delivery_failed", 503)
+        try:
+            teacher_invitations.mark_invitation_sent(
+                get_db(), invitation_id=result["invitation_id"]
+            )
+        except Exception as exc:
+            app.logger.error(
+                "Could not record invitation delivery id=%s error_type=%s",
+                result["invitation_id"], type(exc).__name__,
+            )
+
+    return jsonify({
+        "invitation_id": result["invitation_id"],
+        "expires_at": result["expires_at"],
+        "created": result["created"],
+    }), 201 if result["created"] else 200
+
+
+@app.route("/school/accept-invitation", methods=["GET", "POST"])
+def school_accept_invitation():
+    """Public one-time activation form; the bearer token arrives only in the URL fragment."""
+    if request.method == "GET":
+        return render_template(
+            "teacher_invitation_accept.html",
+            csrf_token=_csrf_token(), error=None, success=False,
+        )
+
+    csrf_token = _csrf_token()
+    if not _valid_csrf():
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="This request could not be validated. Reopen the invitation email.",
+            success=False,
+        ), 400
+    if set(request.form.keys()) != {"csrf_token", "token", "password", "confirm_password"}:
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="The submitted form is invalid. Reopen the invitation email.",
+            success=False,
+        ), 400
+    password = request.form.get("password", "")
+    if password != request.form.get("confirm_password", ""):
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="The passwords do not match.", success=False,
+        ), 400
+
+    try:
+        teacher_invitations.accept_teacher_invitation(
+            get_db(), token=request.form.get("token", ""), password=password
+        )
+    except teacher_invitations.InvitationNotFound:
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="This invitation is invalid, expired, or has already been used. Reopen a current invitation email.",
+            success=False,
+        ), 410
+    except teacher_invitations.InvitationConflict:
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="This invitation can no longer be completed. Contact your school administrator.",
+            success=False,
+        ), 409
+    except teacher_invitations.InvitationAuditError:
+        app.logger.error("Teacher invitation acceptance audit persistence failed")
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="The account could not be activated. Contact your school administrator.",
+            success=False,
+        ), 500
+    except ValueError as exc:
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error=str(exc), success=False,
+        ), 400
+    except Exception:
+        app.logger.exception("Teacher invitation acceptance failed")
+        return render_template(
+            "teacher_invitation_accept.html", csrf_token=csrf_token,
+            error="The account could not be activated. Contact your school administrator.",
+            success=False,
+        ), 500
+
+    session.clear()
+    return render_template(
+        "teacher_invitation_accept.html",
+        csrf_token=_csrf_token(), error=None, success=True,
+    )
+
+
+
 @app.post("/api/admin/school-users")
 def admin_create_school_user():
     body = request.get_json(silent=True)
     allowed = {"email", "password", "institution_id", "role_name", "teacher_id"}
     if not isinstance(body, dict) or set(body) - allowed:
         return err("unsupported_payload", 400)
+    if (
+        os.environ.get("APP_ENV", "").strip().lower() == "production"
+        and body.get("role_name") == "Teacher Portal"
+    ):
+        return err("teacher_invitation_required", 410)
     try:
         created = identity.create_school_user(
             get_db(),

@@ -40,6 +40,9 @@ def test_every_registered_route_method_has_an_explicit_access_policy():
         ("school_teacher_create_leave_request", "POST", "school_user"),
         ("school_revoke_teacher_identity", "POST", "school_user"),
         ("school_create_teacher_identity", "POST", "school_user"),
+        ("school_create_teacher_invitation", "POST", "school_user"),
+        ("school_accept_invitation", "GET", "public"),
+        ("school_accept_invitation", "POST", "public"),
         ("api_status", "GET", "public"),
         ("logout", "POST", "authenticated"),
         ("future_blueprint.export_all", "GET", "unclassified"),
@@ -133,6 +136,7 @@ def test_seeded_institution_roles_match_the_explicit_school_route_matrix():
         ("school_teacher_create_leave_request", "POST"): {"Teacher Portal"},
         ("school_revoke_teacher_identity", "POST"): {"Institution Admin"},
         ("school_create_teacher_identity", "POST"): {"Institution Admin"},
+        ("school_create_teacher_invitation", "POST"): {"Institution Admin"},
         ("school_classes", "GET"): {
             "Institution Admin", "Principal", "Academic Coordinator",
         },
@@ -243,6 +247,7 @@ def test_school_route_permission_matrix_denies_each_unassigned_role(
         ("school_create_leave_request", "POST", "/api/school/leave-requests", {"Institution Admin", "Principal", "HR/Attendance Officer"}),
         ("school_decide_leave_approval", "POST", "/api/school/leave-requests/missing/decision", {"Principal", "HR/Attendance Officer"}),
         ("school_create_job", "POST", "/api/school/jobs", {"Institution Admin"}),
+        ("school_create_teacher_invitation", "POST", "/api/school/teacher-invitations", {"Institution Admin"}),
         ("school_get_job", "GET", "/api/school/jobs/missing-job", {"Institution Admin", "Principal"}),
     ]
 

@@ -958,3 +958,423 @@ def test_tenant_teacher_provisioning_does_not_disclose_cross_tenant_email_existe
     assert conn.execute("SELECT user_id FROM teachers WHERE id=?", (new_teacher,)).fetchone()["user_id"] is None
     assert conn.execute("SELECT COUNT(*) FROM users WHERE email=?", (e["user_b"]["email"],)).fetchone()[0] == 1
     conn.close()
+
+
+def _configure_teacher_invitation_mailer(monkeypatch, app_module, sent, *, fail=False):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://school.example.test")
+    monkeypatch.setenv("SCHOOL_INVITATION_SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SCHOOL_INVITATION_SMTP_PORT", "587")
+    monkeypatch.setenv("SCHOOL_INVITATION_SMTP_USERNAME", "mailer@example.test")
+    monkeypatch.setenv("SCHOOL_INVITATION_SMTP_PASSWORD", "test-only-not-a-real-secret")
+    monkeypatch.setenv("SCHOOL_INVITATION_SMTP_FROM", "mailer@example.test")
+
+    def fake_send(email, invitation_url, expires_at):
+        if fail:
+            raise RuntimeError("simulated_smtp_failure")
+        sent.append({"email": email, "url": invitation_url, "expires_at": expires_at})
+
+    monkeypatch.setattr(app_module.email_delivery, "send_teacher_invitation_email", fake_send)
+
+
+def _new_unlinked_teacher(e, code_prefix="INV"):
+    conn = init_db(e["path"])
+    teacher_id = core.create_teacher(
+        conn, None, e["tenant_a"], code_prefix + "-" + uuid.uuid4().hex[:8]
+    )
+    conn.close()
+    return teacher_id
+
+
+def _invitation_token(sent):
+    from urllib.parse import unquote
+    return unquote(sent[-1]["url"].split("#token=", 1)[1])
+
+
+def test_teacher_invitation_round_trip_is_hashed_single_use_and_idempotent(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent)
+    teacher_id = _new_unlinked_teacher(e)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    email = "invited-" + uuid.uuid4().hex[:8] + "@school.example"
+    key = "teacher-invite-roundtrip-0001"
+    payload = {"email": email, "teacher_id": teacher_id}
+    created = client.post(
+        "/api/school/teacher-invitations", json=payload, headers=headers(csrf, key)
+    )
+    assert created.status_code == 201, created.get_json()
+    result = created.get_json()
+    assert set(result) == {"invitation_id", "expires_at", "created"}
+    assert result["created"] is True
+    assert email not in created.get_data(as_text=True)
+    assert len(sent) == 1
+    token = _invitation_token(sent)
+    assert token not in created.get_data(as_text=True)
+
+    conn = init_db(e["path"])
+    invitation = conn.execute(
+        "SELECT * FROM teacher_invitations WHERE id=?", (result["invitation_id"],)
+    ).fetchone()
+    key_row = conn.execute(
+        "SELECT * FROM teacher_invitation_keys WHERE invitation_id=?",
+        (result["invitation_id"],),
+    ).fetchone()
+    assert invitation["token_hash"] == __import__("hashlib").sha256(token.encode()).hexdigest()
+    assert token not in invitation["token_hash"]
+    assert invitation["sent_at"] is not None
+    assert invitation["accepted_at"] is None
+    assert key_row["idempotency_key_hash"] != key
+    assert key not in key_row["idempotency_key_hash"]
+    assert conn.execute(
+        "SELECT COUNT(*) FROM users WHERE lower(email)=?", (email,)
+    ).fetchone()[0] == 0
+    conn.close()
+
+    replay = client.post(
+        "/api/school/teacher-invitations", json=payload, headers=headers(csrf, key)
+    )
+    assert replay.status_code == 200
+    assert replay.get_json()["created"] is False
+    assert replay.get_json()["invitation_id"] == result["invitation_id"]
+    assert len(sent) == 1
+
+    conflict = client.post(
+        "/api/school/teacher-invitations",
+        json={"email": "different-" + uuid.uuid4().hex[:8] + "@school.example",
+              "teacher_id": teacher_id},
+        headers=headers(csrf, key),
+    )
+    assert conflict.status_code == 409
+    assert conflict.get_json() == {"error": "idempotency_key_conflict"}
+
+    accept_client = e["app"].app.test_client()
+    page = accept_client.get("/school/accept-invitation")
+    assert page.status_code == 200
+    assert token not in page.get_data(as_text=True)
+    assert page.headers["Cache-Control"] == "no-store"
+    assert page.headers["Referrer-Policy"] == "no-referrer"
+    csrf_match = re.search(r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True))
+    assert csrf_match
+    accepted = accept_client.post(
+        "/school/accept-invitation",
+        data={
+            "csrf_token": csrf_match.group(1), "token": token,
+            "password": "a newly chosen teacher password",
+            "confirm_password": "a newly chosen teacher password",
+        },
+    )
+    assert accepted.status_code == 200
+    assert "Your account is ready" in accepted.get_data(as_text=True)
+
+    conn = init_db(e["path"])
+    user = conn.execute(
+        "SELECT id, status, password_hash FROM users WHERE lower(email)=?", (email,)
+    ).fetchone()
+    linked = conn.execute(
+        "SELECT user_id, institution_id FROM teacher_identity_links WHERE teacher_id=?",
+        (teacher_id,),
+    ).fetchone()
+    invitation = conn.execute(
+        "SELECT accepted_at FROM teacher_invitations WHERE id=?", (result["invitation_id"],)
+    ).fetchone()
+    event_types = {
+        row["event_type"] for row in conn.execute(
+            "SELECT event_type FROM teacher_invitation_events WHERE invitation_id=?",
+            (result["invitation_id"],),
+        ).fetchall()
+    }
+    assert user["status"] == "active"
+    assert user["password_hash"].startswith("scrypt:")
+    assert linked["user_id"] == user["id"]
+    assert linked["institution_id"] == e["tenant_a"]
+    assert invitation["accepted_at"] is not None
+    assert {"created", "sent", "accepted"} <= event_types
+    authenticated = identity.authenticate_school_user(
+        conn, email=email, password="a newly chosen teacher password"
+    )
+    assert authenticated["id"] == user["id"]
+    conn.close()
+
+    retry_page = accept_client.get("/school/accept-invitation")
+    retry_csrf = re.search(
+        r'name="csrf_token" value="([^"]+)"', retry_page.get_data(as_text=True)
+    ).group(1)
+    reused = accept_client.post(
+        "/school/accept-invitation",
+        data={
+            "csrf_token": retry_csrf, "token": token,
+            "password": "a newly chosen teacher password",
+            "confirm_password": "a newly chosen teacher password",
+        },
+    )
+    assert reused.status_code == 410
+
+
+def test_teacher_invitation_rejects_cross_tenant_teacher_and_non_manager(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    foreign = client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "foreign-invite-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": e["teacher_b"],
+        },
+        headers=headers(csrf, "teacher-invite-foreign-0001"),
+    )
+    assert foreign.status_code == 404
+    assert foreign.get_json() == {"error": "teacher_identity_not_found"}
+    assert sent == []
+
+    teacher_id = _new_unlinked_teacher(e)
+    principal_client = e["app"].app.test_client()
+    principal_csrf = login(principal_client, e["principal_a"])
+    denied = principal_client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "denied-invite-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": teacher_id,
+        },
+        headers=headers(principal_csrf, "teacher-invite-denied-0001"),
+    )
+    assert denied.status_code == 403
+    assert denied.get_json() == {"error": "permission_denied"}
+    conn = init_db(e["path"])
+    assert conn.execute("SELECT COUNT(*) FROM teacher_invitations").fetchone()[0] == 0
+    conn.close()
+
+
+def test_teacher_invitation_revalidates_manage_users_inside_write_transaction(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent)
+    teacher_id = _new_unlinked_teacher(e)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    original = identity.institution_permissions
+
+    def revoked_after_middleware(conn, *, user_id, institution_id):
+        if conn.in_transaction:
+            return set()
+        return original(conn, user_id=user_id, institution_id=institution_id)
+
+    monkeypatch.setattr(identity, "institution_permissions", revoked_after_middleware)
+    response = client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "revoked-invite-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": teacher_id,
+        },
+        headers=headers(csrf, "teacher-invite-revoked-0001"),
+    )
+    assert response.status_code == 403
+    assert sent == []
+    conn = init_db(e["path"])
+    assert conn.execute("SELECT COUNT(*) FROM teacher_invitations").fetchone()[0] == 0
+    conn.close()
+
+
+def test_teacher_invitation_delivery_failure_revokes_and_allows_retry(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent, fail=True)
+    teacher_id = _new_unlinked_teacher(e)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    email = "delivery-fail-" + uuid.uuid4().hex[:8] + "@school.example"
+    key = "teacher-invite-delivery-retry-0001"
+    payload = {"email": email, "teacher_id": teacher_id}
+    failed = client.post(
+        "/api/school/teacher-invitations", json=payload, headers=headers(csrf, key)
+    )
+    assert failed.status_code == 503
+    conn = init_db(e["path"])
+    row = conn.execute(
+        "SELECT id, revoked_at FROM teacher_invitations WHERE email=?", (email,)
+    ).fetchone()
+    assert row is not None and row["revoked_at"] is not None
+    assert conn.execute(
+        "SELECT COUNT(*) FROM teacher_invitation_keys WHERE invitation_id=?",
+        (row["id"],),
+    ).fetchone()[0] == 0
+    conn.close()
+
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent, fail=False)
+    retried = client.post(
+        "/api/school/teacher-invitations", json=payload, headers=headers(csrf, key)
+    )
+    assert retried.status_code == 201
+    assert retried.get_json()["created"] is True
+    assert len(sent) == 1
+
+
+def test_teacher_invitation_fails_closed_without_delivery_configuration(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    for key in (
+        "PUBLIC_BASE_URL", "SCHOOL_INVITATION_SMTP_HOST",
+        "SCHOOL_INVITATION_SMTP_PORT", "SCHOOL_INVITATION_SMTP_USERNAME",
+        "SCHOOL_INVITATION_SMTP_PASSWORD", "SCHOOL_INVITATION_SMTP_FROM",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    teacher_id = _new_unlinked_teacher(e)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    response = client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "no-mail-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": teacher_id,
+        },
+        headers=headers(csrf, "teacher-invite-no-mail-0001"),
+    )
+    assert response.status_code == 503
+    assert response.get_json() == {"error": "invitation_delivery_unavailable"}
+    conn = init_db(e["path"])
+    assert conn.execute("SELECT COUNT(*) FROM teacher_invitations").fetchone()[0] == 0
+    conn.close()
+
+
+def test_teacher_invitation_expiry_and_password_validation_fail_closed(
+    teacher_env, monkeypatch
+):
+    from datetime import timedelta
+
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent)
+    teacher_id = _new_unlinked_teacher(e)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    response = client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "expired-invite-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": teacher_id,
+        },
+        headers=headers(csrf, "teacher-invite-expiry-0001"),
+    )
+    assert response.status_code == 201
+    token = _invitation_token(sent)
+    accept_client = e["app"].app.test_client()
+    page = accept_client.get("/school/accept-invitation")
+    csrf_token = re.search(
+        r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True)
+    ).group(1)
+    short = accept_client.post(
+        "/school/accept-invitation",
+        data={
+            "csrf_token": csrf_token, "token": token,
+            "password": "short", "confirm_password": "short",
+        },
+    )
+    assert short.status_code == 400
+    original_now = e["app"].teacher_invitations._now
+    monkeypatch.setattr(
+        e["app"].teacher_invitations, "_now",
+        lambda: original_now() + timedelta(hours=1000),
+    )
+    expired = accept_client.post(
+        "/school/accept-invitation",
+        data={
+            "csrf_token": csrf_token, "token": token,
+            "password": "a valid teacher password",
+            "confirm_password": "a valid teacher password",
+        },
+    )
+    assert expired.status_code == 410
+    conn = init_db(e["path"])
+    assert conn.execute(
+        "SELECT COUNT(*) FROM users WHERE email LIKE 'expired-invite-%'"
+    ).fetchone()[0] == 0
+    conn.close()
+
+
+def test_teacher_invitation_audit_failure_rolls_back_every_record(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent)
+    teacher_id = _new_unlinked_teacher(e)
+    conn = init_db(e["path"])
+    conn.execute(
+        """
+        CREATE TRIGGER fail_teacher_invitation_audit
+        BEFORE INSERT ON audit_log
+        WHEN NEW.action_type = 'teacher_invitation_created'
+        BEGIN
+            SELECT RAISE(ABORT, 'teacher_invitation_audit_unavailable');
+        END
+        """
+    )
+    conn.commit()
+    conn.close()
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    response = client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "audit-invite-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": teacher_id,
+        },
+        headers=headers(csrf, "teacher-invite-audit-0001"),
+    )
+    assert response.status_code == 500
+    assert sent == []
+    conn = init_db(e["path"])
+    assert conn.execute("SELECT COUNT(*) FROM teacher_invitations").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM teacher_invitation_keys").fetchone()[0] == 0
+    conn.close()
+
+
+def test_production_requires_invitation_instead_of_direct_teacher_password(
+    teacher_env, monkeypatch
+):
+    e = teacher_env
+    teacher_id = _new_unlinked_teacher(e)
+    monkeypatch.setenv("APP_ENV", "production")
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    response = client.post(
+        "/api/school/teacher-identities",
+        json={
+            "email": "legacy-direct-" + uuid.uuid4().hex[:8] + "@school.example",
+            "password": "a unique teacher portal password",
+            "teacher_id": teacher_id,
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 410
+    assert response.get_json() == {"error": "teacher_invitation_required"}
+
+    platform_client = e["app"].app.test_client()
+    with platform_client.session_transaction() as session:
+        session["user"] = "platform-admin"
+        session["role"] = "platform_admin"
+        session["csrf_token"] = "platform-csrf"
+    admin_route = platform_client.post(
+        "/api/admin/school-users",
+        json={
+            "email": "legacy-admin-direct-" + uuid.uuid4().hex[:8] + "@school.example",
+            "password": "a unique teacher portal password",
+            "institution_id": e["tenant_a"],
+            "role_name": "Teacher Portal",
+            "teacher_id": teacher_id,
+        },
+        headers={"X-CSRF-Token": "platform-csrf"},
+    )
+    assert admin_route.status_code == 410
+    assert admin_route.get_json() == {"error": "teacher_invitation_required"}

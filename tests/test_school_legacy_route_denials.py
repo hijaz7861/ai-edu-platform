@@ -19,6 +19,7 @@ SCHOOL_API_ROUTE_METHODS = frozenset({
     ("school_teacher_create_leave_request", "POST"),
     ("school_revoke_teacher_identity", "POST"),
     ("school_create_teacher_identity", "POST"),
+    ("school_create_teacher_invitation", "POST"),
     ("school_classes", "GET"),
     ("school_create_class", "POST"),
     ("school_question_banks", "GET"),
@@ -169,7 +170,7 @@ def test_school_session_is_denied_from_every_registered_platform_route_and_bluep
 
     allowed_paths = {
         "/", "/auth/login", "/auth/school-login", "/auth/logout",
-        "/school", "/health", "/api/status",
+        "/school", "/school/accept-invitation", "/health", "/api/status",
     }
     checked = []
     blueprint_routes = set()

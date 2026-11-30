@@ -407,6 +407,184 @@ def _add_tenant_job_binding_integrity_guards(conn: sqlite3.Connection) -> None:
     ensure_schema(conn, commit=False)
 
 
+def _add_teacher_invitation_workflow(conn: sqlite3.Connection) -> None:
+    """Add single-use, tenant-bound Teacher Portal invitation records."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS teacher_invitations (
+            id TEXT PRIMARY KEY,
+            token_hash TEXT NOT NULL UNIQUE
+                CHECK(length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
+            email TEXT NOT NULL,
+            institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE RESTRICT,
+            teacher_id TEXT NOT NULL REFERENCES teachers(id) ON DELETE RESTRICT,
+            created_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            sent_at TEXT,
+            accepted_at TEXT,
+            revoked_at TEXT,
+            CHECK(accepted_at IS NULL OR revoked_at IS NULL)
+        )
+        """
+    )
+    conn.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_teacher_invitations_active_teacher
+           ON teacher_invitations(teacher_id)
+           WHERE accepted_at IS NULL AND revoked_at IS NULL"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_teacher_invitations_token
+           ON teacher_invitations(token_hash, expires_at)"""
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS teacher_invitation_keys (
+            institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE RESTRICT,
+            actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+            idempotency_key_hash TEXT NOT NULL CHECK(length(idempotency_key_hash) = 64),
+            request_hash TEXT NOT NULL CHECK(length(request_hash) = 64),
+            invitation_id TEXT NOT NULL REFERENCES teacher_invitations(id) ON DELETE RESTRICT,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(institution_id, actor_id, idempotency_key_hash)
+        )
+        """
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_teacher_invitation_keys_expiry
+           ON teacher_invitation_keys(institution_id, expires_at)"""
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS teacher_invitation_events (
+            id TEXT PRIMARY KEY,
+            invitation_id TEXT NOT NULL REFERENCES teacher_invitations(id) ON DELETE RESTRICT,
+            institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE RESTRICT,
+            actor_id TEXT REFERENCES users(id) ON DELETE RESTRICT,
+            event_type TEXT NOT NULL CHECK(event_type IN (
+                'created', 'resent', 'sent', 'delivery_failed',
+                'accepted', 'superseded', 'expired'
+            )),
+            details TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_teacher_invitation_events_tenant
+           ON teacher_invitation_events(institution_id, created_at)"""
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitations_scope_insert
+        BEFORE INSERT ON teacher_invitations
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM institutions i
+            JOIN teachers t ON t.institution_id = i.id
+            JOIN users actor ON actor.id = NEW.created_by
+            WHERE i.id = NEW.institution_id AND i.status = 'active'
+              AND t.id = NEW.teacher_id AND t.status = 'active'
+              AND t.user_id IS NULL
+              AND actor.institution_id = i.id AND actor.status = 'active'
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'teacher_invitation_scope_mismatch');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitation_keys_scope_insert
+        BEFORE INSERT ON teacher_invitation_keys
+        WHEN NOT EXISTS (
+            SELECT 1 FROM teacher_invitations invitation
+            WHERE invitation.id = NEW.invitation_id
+              AND invitation.institution_id = NEW.institution_id
+              AND invitation.created_by = NEW.actor_id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'teacher_invitation_key_scope_mismatch');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitation_events_scope_insert
+        BEFORE INSERT ON teacher_invitation_events
+        WHEN NOT EXISTS (
+            SELECT 1 FROM teacher_invitations invitation
+            WHERE invitation.id = NEW.invitation_id
+              AND invitation.institution_id = NEW.institution_id
+              AND (
+                  NEW.actor_id IS NULL
+                  OR EXISTS (
+                      SELECT 1 FROM users actor
+                      WHERE actor.id = NEW.actor_id
+                        AND actor.institution_id = NEW.institution_id
+                  )
+              )
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'teacher_invitation_event_scope_mismatch');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitations_update_guard
+        BEFORE UPDATE ON teacher_invitations
+        WHEN NEW.id IS NOT OLD.id
+          OR NEW.institution_id IS NOT OLD.institution_id
+          OR NEW.teacher_id IS NOT OLD.teacher_id
+          OR NEW.email IS NOT OLD.email
+          OR NEW.created_by IS NOT OLD.created_by
+          OR NEW.created_at IS NOT OLD.created_at
+          OR NEW.expires_at IS NOT OLD.expires_at
+          OR (
+              NEW.token_hash IS NOT OLD.token_hash
+              AND NOT (
+                  OLD.sent_at IS NULL AND NEW.sent_at IS NULL
+                  AND OLD.accepted_at IS NULL AND NEW.accepted_at IS NULL
+                  AND OLD.revoked_at IS NULL AND NEW.revoked_at IS NULL
+              )
+          )
+          OR (OLD.sent_at IS NOT NULL AND NEW.sent_at IS NOT OLD.sent_at)
+          OR (OLD.accepted_at IS NOT NULL AND NEW.accepted_at IS NOT OLD.accepted_at)
+          OR (OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NOT OLD.revoked_at)
+          OR (NEW.accepted_at IS NOT NULL AND NEW.revoked_at IS NOT NULL)
+        BEGIN
+            SELECT RAISE(ABORT, 'teacher invitation identity/state is immutable');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitations_no_delete
+        BEFORE DELETE ON teacher_invitations BEGIN
+            SELECT RAISE(ABORT, 'teacher invitations are retained for audit');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitation_events_no_update
+        BEFORE UPDATE ON teacher_invitation_events BEGIN
+            SELECT RAISE(ABORT, 'teacher invitation events are append-only');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS teacher_invitation_events_no_delete
+        BEFORE DELETE ON teacher_invitation_events BEGIN
+            SELECT RAISE(ABORT, 'teacher invitation events are append-only');
+        END
+        """
+    )
+
+
 _MIGRATIONS = (
     (1, "school_identity_password_hash", _add_school_password_hash),
     (2, "tenant_background_jobs", _add_tenant_job_schema),
@@ -416,6 +594,7 @@ _MIGRATIONS = (
     (6, "tenant_teacher_identity_links", _add_teacher_identity_links),
     (7, "teacher_identity_revocation_workflow", _add_teacher_identity_revocation_workflow),
     (8, "tenant_job_binding_integrity_guards", _add_tenant_job_binding_integrity_guards),
+    (9, "teacher_portal_invitation_lifecycle", _add_teacher_invitation_workflow),
 )
 
 
