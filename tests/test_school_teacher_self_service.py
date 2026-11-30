@@ -1256,6 +1256,9 @@ def test_teacher_invitation_fails_closed_without_delivery_configuration(
         "https://localhost",
         "https://127.0.0.1",
         "https://school",
+        "https://school.example.org:99999",
+        "https://school.example.org:invalid",
+        "https://[::1",
     ],
 )
 def test_teacher_invitation_rejects_non_public_or_placeholder_base_urls(
