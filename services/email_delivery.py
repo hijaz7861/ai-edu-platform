@@ -1,4 +1,5 @@
 """SMTP delivery for Teacher Portal invitations (STARTTLS with certificate validation)."""
+import ipaddress
 import os
 import re
 import smtplib
@@ -39,6 +40,28 @@ def _settings():
         or any(ch in base_url for ch in "\r\n")
     ):
         raise EmailDeliveryNotConfigured("invitation_email_not_configured")
+
+    # Do not send activation links to reserved/example or local-only hosts.
+    # These values commonly survive when operators copy .env.example into a
+    # deployment without replacing its placeholder public URL.
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if (
+        not hostname
+        or hostname == "localhost"
+        or hostname.endswith((".localhost", ".local", ".example", ".test", ".invalid"))
+    ):
+        raise EmailDeliveryNotConfigured("invitation_email_not_configured")
+    try:
+        parsed.port  # Force urllib to validate a supplied port.
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        if ":" in hostname:
+            raise EmailDeliveryNotConfigured("invitation_email_not_configured") from None
+        if "." not in hostname:
+            raise EmailDeliveryNotConfigured("invitation_email_not_configured")
+    else:
+        if not address.is_global:
+            raise EmailDeliveryNotConfigured("invitation_email_not_configured")
     return {
         "host": host, "port": port, "username": username,
         "password": password, "sender": sender, "base_url": base_url.rstrip("/"),
