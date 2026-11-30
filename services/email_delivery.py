@@ -41,7 +41,7 @@ def _settings():
         parsed.scheme.lower() != "https" or not parsed.netloc
         or parsed.username is not None or parsed.password is not None
         or parsed.query or parsed.fragment
-        or any(ch in base_url for ch in "\\r\\n")
+        or any(ch in base_url for ch in "\r\n")
     ):
         raise EmailDeliveryNotConfigured("invitation_email_not_configured")
 
