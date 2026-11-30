@@ -14,6 +14,17 @@ def _versions(conn):
     ]
 
 
+
+
+def _drop_teacher_invitation_migration(conn):
+    """Return a latest-schema fixture to the pre-v9 migration state."""
+    conn.execute("DROP TRIGGER IF EXISTS schema_migrations_no_delete")
+    conn.execute("DELETE FROM schema_migrations WHERE version = 9")
+    conn.execute("DROP TABLE IF EXISTS teacher_invitation_events")
+    conn.execute("DROP TABLE IF EXISTS teacher_invitation_keys")
+    conn.execute("DROP TABLE IF EXISTS teacher_invitations")
+
+
 def test_migrations_are_versioned_and_idempotent(tmp_path):
     path = str(tmp_path / "migrations.sqlite")
     first = init_db(path)
@@ -26,6 +37,7 @@ def test_migrations_are_versioned_and_idempotent(tmp_path):
         (6, "tenant_teacher_identity_links"),
         (7, "teacher_identity_revocation_workflow"),
         (8, "tenant_job_binding_integrity_guards"),
+        (9, "teacher_portal_invitation_lifecycle"),
     ]
     assert _versions(first) == expected
     assert "password_hash" in {
@@ -50,6 +62,7 @@ def test_tenant_job_binding_migration_upgrades_v7_database(tmp_path):
     conn = init_db(str(tmp_path / "tenant-job-binding-upgrade.sqlite"))
     conn.execute("DROP TRIGGER schema_migrations_no_delete")
     conn.execute("DELETE FROM schema_migrations WHERE version=8")
+    _drop_teacher_invitation_migration(conn)
     conn.execute("DROP TRIGGER IF EXISTS tenant_jobs_identity_immutable")
     conn.execute("DROP TRIGGER IF EXISTS tenant_job_events_validate_binding")
     conn.commit()
@@ -62,7 +75,10 @@ def test_tenant_job_binding_migration_upgrades_v7_database(tmp_path):
     }
     assert "tenant_jobs_identity_immutable" in triggers
     assert "tenant_job_events_validate_binding" in triggers
-    assert _versions(conn)[-1] == (8, "tenant_job_binding_integrity_guards")
+    assert _versions(conn)[-2:] == [
+        (8, "tenant_job_binding_integrity_guards"),
+        (9, "teacher_portal_invitation_lifecycle"),
+    ]
     conn.close()
 
 
@@ -73,6 +89,7 @@ def test_tenant_job_binding_migration_refuses_mismatched_legacy_events(tmp_path)
     conn = init_db(str(tmp_path / "tenant-job-binding-corrupt.sqlite"))
     conn.execute("DROP TRIGGER schema_migrations_no_delete")
     conn.execute("DELETE FROM schema_migrations WHERE version=8")
+    _drop_teacher_invitation_migration(conn)
     conn.execute("DROP TRIGGER IF EXISTS tenant_jobs_identity_immutable")
     conn.execute("DROP TRIGGER IF EXISTS tenant_job_events_validate_binding")
     conn.execute(
@@ -213,6 +230,7 @@ def test_concurrent_database_initialization_applies_each_migration_once(tmp_path
         (6, "tenant_teacher_identity_links"),
         (7, "teacher_identity_revocation_workflow"),
         (8, "tenant_job_binding_integrity_guards"),
+        (9, "teacher_portal_invitation_lifecycle"),
     ]
     assert all(versions == expected and has_jobs for versions, has_jobs in results)
 
@@ -226,7 +244,10 @@ def test_tenant_leave_request_key_migration_has_expiry_column(tmp_path):
         ).fetchall()
     }
     assert {"idempotency_key_hash", "request_hash", "actor_id", "expires_at"} <= columns
-    assert _versions(conn)[-1] == (8, "tenant_job_binding_integrity_guards")
+    assert _versions(conn)[-2:] == [
+        (8, "tenant_job_binding_integrity_guards"),
+        (9, "teacher_portal_invitation_lifecycle"),
+    ]
     conn.close()
 
 
@@ -282,7 +303,10 @@ def test_legacy_v3_leave_key_table_is_upgraded_for_expiry(tmp_path):
     }
     assert "tenant_leave_request_keys_no_update" not in triggers
     assert "tenant_leave_request_keys_no_delete" not in triggers
-    assert _versions(upgraded)[-1] == (8, "tenant_job_binding_integrity_guards")
+    assert _versions(upgraded)[-2:] == [
+        (8, "tenant_job_binding_integrity_guards"),
+        (9, "teacher_portal_invitation_lifecycle"),
+    ]
     upgraded.close()
 
 
@@ -297,7 +321,10 @@ def test_teacher_identity_link_migration_enforces_tenant_scope_and_role(tmp_path
     assert {"self_attendance", "self_leave_request", "view_own_records"} <= set(
         __import__("json").loads(role["permissions"])
     )
-    assert _versions(conn)[-1] == (8, "tenant_job_binding_integrity_guards")
+    assert _versions(conn)[-2:] == [
+        (8, "tenant_job_binding_integrity_guards"),
+        (9, "teacher_portal_invitation_lifecycle"),
+    ]
 
     conn.execute(
         "INSERT INTO institutions(id, name, code, status) VALUES "
