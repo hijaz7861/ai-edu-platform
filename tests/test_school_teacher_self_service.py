@@ -961,7 +961,7 @@ def test_tenant_teacher_provisioning_does_not_disclose_cross_tenant_email_existe
 
 
 def _configure_teacher_invitation_mailer(monkeypatch, app_module, sent, *, fail=False):
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://school.example.test")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://school.example.org")
     monkeypatch.setenv("SCHOOL_INVITATION_SMTP_HOST", "smtp.example.test")
     monkeypatch.setenv("SCHOOL_INVITATION_SMTP_PORT", "587")
     monkeypatch.setenv("SCHOOL_INVITATION_SMTP_USERNAME", "mailer@example.test")
@@ -1242,6 +1242,43 @@ def test_teacher_invitation_fails_closed_without_delivery_configuration(
     )
     assert response.status_code == 503
     assert response.get_json() == {"error": "invitation_delivery_unavailable"}
+    conn = init_db(e["path"])
+    assert conn.execute("SELECT COUNT(*) FROM teacher_invitations").fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://school.example.org",
+        "https://your-school-domain.example",
+        "https://school.example.test",
+        "https://localhost",
+        "https://127.0.0.1",
+        "https://school",
+    ],
+)
+def test_teacher_invitation_rejects_non_public_or_placeholder_base_urls(
+    teacher_env, monkeypatch, base_url
+):
+    e = teacher_env
+    sent = []
+    _configure_teacher_invitation_mailer(monkeypatch, e["app"], sent)
+    monkeypatch.setenv("PUBLIC_BASE_URL", base_url)
+    teacher_id = _new_unlinked_teacher(e)
+    client = e["app"].app.test_client()
+    csrf = login(client, e["admin_a"])
+    response = client.post(
+        "/api/school/teacher-invitations",
+        json={
+            "email": "invalid-base-" + uuid.uuid4().hex[:8] + "@school.example",
+            "teacher_id": teacher_id,
+        },
+        headers=headers(csrf, "teacher-invite-invalid-base-0001"),
+    )
+    assert response.status_code == 503
+    assert response.get_json() == {"error": "invitation_delivery_unavailable"}
+    assert sent == []
     conn = init_db(e["path"])
     assert conn.execute("SELECT COUNT(*) FROM teacher_invitations").fetchone()[0] == 0
     conn.close()
