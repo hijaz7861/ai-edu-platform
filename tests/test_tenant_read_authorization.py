@@ -4,7 +4,7 @@ import uuid
 import pytest
 
 from db import init_db
-from services import core, identity, tenant_jobs, tenant_read
+from services import attendance, core, identity, tenant_jobs, tenant_read
 from services.tenant_jobs import enqueue_job, ensure_schema
 
 
