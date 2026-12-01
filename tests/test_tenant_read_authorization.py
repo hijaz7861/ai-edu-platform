@@ -296,3 +296,80 @@ def test_read_snapshot_refuses_to_nest_in_a_caller_transaction():
     assert conn.in_transaction
     conn.rollback()
     conn.close()
+
+
+
+def test_staff_attendance_and_teacher_leave_reads_are_tenant_scoped_and_ignore_selector(
+    tenant_read_env,
+):
+    """Staff and teacher read APIs must not leak another institution's rows."""
+    env = tenant_read_env
+    conn = init_db(env["app"].DB_PATH if hasattr(env["app"], "DB_PATH") else None)
+    # The fixture's application DB path is patched for this isolated test.
+    # Resolve the linked teacher from the authenticated tenant identity.
+    teacher_a = identity.linked_teacher_for_school_user(
+        conn,
+        user_id=env["teacher"]["id"],
+        institution_id=env["institution_id"],
+    )
+    assert teacher_a is not None
+    suffix = uuid.uuid4().hex[:10]
+    teacher_b = core.create_teacher(
+        conn, None, env["tenant_b_id"], "READ-B-" + suffix
+    )
+    conn.commit()
+
+    event_a = "read-attendance-a-" + suffix
+    event_b = "read-attendance-b-" + suffix
+    created_at = "2026-12-01T00:00:00+00:00"
+    conn.executemany(
+        """INSERT INTO attendance_events
+           (id, teacher_id, institution_id, event_type, timestamp, method,
+            policy_id, status, session_ref, created_at)
+           VALUES (?, ?, ?, 'check_in', '09:00', 'test', NULL, 'present', NULL, ?)""",
+        [
+            (event_a, teacher_a["id"], env["institution_id"], created_at),
+            (event_b, teacher_b, env["tenant_b_id"], created_at),
+        ],
+    )
+
+    leave_type_a = attendance.create_leave_type(
+        conn, env["institution_id"], "Tenant A leave " + suffix, 10
+    )
+    leave_type_b = attendance.create_leave_type(
+        conn, env["tenant_b_id"], "Tenant B leave " + suffix, 10
+    )
+    leave_a = attendance.request_leave(
+        conn, teacher_a["id"], leave_type_a,
+        "2027-08-01", "2027-08-02", "private tenant A reason",
+    )
+    leave_b = attendance.request_leave(
+        conn, teacher_b, leave_type_b,
+        "2027-08-03", "2027-08-04", "private tenant B reason",
+    )
+    conn.close()
+
+    staff_client = _session_client(env, env["admin"])
+    attendance_response = staff_client.get(
+        "/api/school/attendance",
+        query_string={"institution_id": env["tenant_b_id"]},
+    )
+    assert attendance_response.status_code == 200
+    attendance_rows = attendance_response.get_json()["attendance_events"]
+    attendance_ids = {row["id"] for row in attendance_rows}
+    assert event_a in attendance_ids
+    assert event_b not in attendance_ids
+    assert all(row["teacher_id"] == teacher_a["id"] for row in attendance_rows)
+
+    teacher_client = _session_client(env, env["teacher"])
+    leave_response = teacher_client.get(
+        "/api/school/teacher/leave-requests",
+        query_string={"institution_id": env["tenant_b_id"]},
+    )
+    assert leave_response.status_code == 200
+    leave_rows = leave_response.get_json()["leave_requests"]
+    leave_ids = {row["id"] for row in leave_rows}
+    assert leave_a in leave_ids
+    assert leave_b not in leave_ids
+    assert "private tenant A reason" not in leave_response.get_data(as_text=True)
+    assert "private tenant B reason" not in leave_response.get_data(as_text=True)
