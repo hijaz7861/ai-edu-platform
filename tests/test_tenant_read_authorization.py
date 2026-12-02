@@ -362,6 +362,16 @@ def test_staff_attendance_and_teacher_leave_reads_are_tenant_scoped_and_ignore_s
     assert all(row["teacher_id"] == teacher_a["id"] for row in attendance_rows)
 
     teacher_client = _session_client(env, env["teacher"])
+    teacher_attendance_response = teacher_client.get(
+        "/api/school/teacher/attendance",
+        query_string={"institution_id": env["tenant_b_id"]},
+    )
+    assert teacher_attendance_response.status_code == 200
+    teacher_attendance_rows = teacher_attendance_response.get_json()["attendance_events"]
+    teacher_attendance_ids = {row["id"] for row in teacher_attendance_rows}
+    assert event_a in teacher_attendance_ids
+    assert event_b not in teacher_attendance_ids
+
     leave_response = teacher_client.get(
         "/api/school/teacher/leave-requests",
         query_string={"institution_id": env["tenant_b_id"]},
