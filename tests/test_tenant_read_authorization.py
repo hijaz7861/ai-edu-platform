@@ -317,9 +317,15 @@ def test_staff_attendance_and_teacher_leave_reads_are_tenant_scoped_and_ignore_s
     teacher_b = core.create_teacher(
         conn, None, env["tenant_b_id"], "READ-B-" + suffix
     )
+    # A second teacher in the same institution is a separate self-service
+    # principal; teacher A must not see this peer's attendance event.
+    teacher_peer = core.create_teacher(
+        conn, None, env["institution_id"], "READ-PEER-" + suffix
+    )
     conn.commit()
 
     event_a = "read-attendance-a-" + suffix
+    event_peer = "read-attendance-peer-" + suffix
     event_b = "read-attendance-b-" + suffix
     created_at = "2026-12-01T00:00:00+00:00"
     conn.executemany(
@@ -329,6 +335,7 @@ def test_staff_attendance_and_teacher_leave_reads_are_tenant_scoped_and_ignore_s
            VALUES (?, ?, ?, 'check_in', '09:00', 'test', NULL, 'present', NULL, ?)""",
         [
             (event_a, teacher_a["id"], env["institution_id"], created_at),
+            (event_peer, teacher_peer, env["institution_id"], created_at),
             (event_b, teacher_b, env["tenant_b_id"], created_at),
         ],
     )
@@ -370,6 +377,7 @@ def test_staff_attendance_and_teacher_leave_reads_are_tenant_scoped_and_ignore_s
     teacher_attendance_rows = teacher_attendance_response.get_json()["attendance_events"]
     teacher_attendance_ids = {row["id"] for row in teacher_attendance_rows}
     assert event_a in teacher_attendance_ids
+    assert event_peer not in teacher_attendance_ids
     assert event_b not in teacher_attendance_ids
 
     leave_response = teacher_client.get(
