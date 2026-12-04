@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Activate Teacher Portal — AI Education Platform</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f4f7fb; color: #172033; }
+    main { width: min(92vw, 430px); box-sizing: border-box; padding: 30px; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; box-shadow: 0 12px 36px rgba(15, 23, 42, .08); }
+    h1 { margin: 0 0 8px; font-size: 1.5rem; }
+    p { color: #526078; line-height: 1.5; }
+    label { display: block; margin: 16px 0 6px; font-weight: 600; }
+    input { box-sizing: border-box; width: 100%; padding: 12px; border: 1px solid #cbd5e1; border-radius: 9px; font: inherit; }
+    button, a.button { display: block; width: 100%; box-sizing: border-box; margin-top: 22px; padding: 12px; border: 0; border-radius: 9px; background: #2457c5; color: white; font: inherit; font-weight: 650; text-align: center; text-decoration: none; cursor: pointer; }
+    .error { padding: 10px 12px; border-radius: 8px; background: #fff1f0; color: #9b1c1c; }
+    .success { padding: 10px 12px; border-radius: 8px; background: #ecfdf3; color: #166534; }
+    .small { font-size: .88rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Teacher Portal activation</h1>
+    {% if success %}
+      <p class="success">Your account is ready. Sign in with your school email and the password you just created.</p>
+      <a class="button" href="/">Go to sign in</a>
+    {% else %}
+      <p>Choose a password to activate the Teacher Portal account invited by your school.</p>
+      {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+      <form id="invitation-form" method="post" action="/school/accept-invitation" autocomplete="on">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" id="invitation-token" name="token" value="">
+        <label for="password">New password</label>
+        <input id="password" type="password" name="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+        <label for="confirm-password">Confirm password</label>
+        <input id="confirm-password" type="password" name="confirm_password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+        <button type="submit">Activate account</button>
+      </form>
+      <p class="small">Use at least 12 characters. The invitation is single-use and expires automatically.</p>
+    {% endif %}
+  </main>
+  {% if not success %}
+  <script>
+    (() => {
+      const tokenInput = document.getElementById("invitation-token");
+      const token = new URLSearchParams(window.location.hash.slice(1)).get("token") || "";
+      tokenInput.value = token;
+      if (window.location.hash) window.history.replaceState(null, "", window.location.pathname);
+      document.getElementById("invitation-form").addEventListener("submit", (event) => {
+        if (!tokenInput.value) {
+          event.preventDefault();
+          const message = document.createElement("p");
+          message.className = "error";
+          message.textContent = "The invitation token is missing. Reopen the original invitation email.";
+          document.getElementById("invitation-form").prepend(message);
+        }
+      });
+    })();
+  </script>
+  {% endif %}
+</body>
+</html>
