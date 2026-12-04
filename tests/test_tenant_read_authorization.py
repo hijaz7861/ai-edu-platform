@@ -366,7 +366,11 @@ def test_staff_attendance_and_teacher_leave_reads_are_tenant_scoped_and_ignore_s
     attendance_ids = {row["id"] for row in attendance_rows}
     assert event_a in attendance_ids
     assert event_b not in attendance_ids
-    assert all(row["teacher_id"] == teacher_a["id"] for row in attendance_rows)
+    # Institution administrators may see every teacher in their own tenant;
+    # only the foreign institution must be excluded from this staff read.
+    assert {row["teacher_id"] for row in attendance_rows} == {
+        teacher_a["id"], teacher_peer
+    }
 
     teacher_client = _session_client(env, env["teacher"])
     teacher_attendance_response = teacher_client.get(
