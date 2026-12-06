@@ -927,3 +927,25 @@ def test_health_check_scopes_every_registered_resource_to_job_tenant(job_env):
     assert result == {resource: 1 for resource in resources}
     assert get_tenant_job(conn, job_id=job_id, institution_id=e["b"]) is None
     conn.close()
+
+def test_job_event_database_trigger_rejects_cross_tenant_actor_binding(job_env):
+    e = job_env
+    conn = init_db(e["path"])
+    job_id, _ = enqueue(conn, e["a"], e["ua"], "event-binding-tenant-0001", ["classes"])
+
+    # A forged event must not attribute Tenant A's job to Tenant B's actor,
+    # even if application-level validation is accidentally bypassed.
+    with pytest.raises(sqlite3.IntegrityError, match="tenant job event binding mismatch"):
+        conn.execute(
+            """INSERT INTO tenant_job_events
+               (id, job_id, institution_id, actor_id, event_type, detail_json, created_at)
+               VALUES (?, ?, ?, ?, 'job_started', '{}', '2026-12-06T00:00:00+00:00')""",
+            ("forged-event-" + uuid.uuid4().hex, job_id, e["b"], e["ub"]["id"]),
+        )
+
+    # The rejected statement must not have left a forged audit event behind.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM tenant_job_events WHERE job_id=? AND institution_id=?",
+        (job_id, e["b"]),
+    ).fetchone()[0] == 0
+    conn.close()
