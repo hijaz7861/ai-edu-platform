@@ -949,3 +949,33 @@ def test_job_event_database_trigger_rejects_cross_tenant_actor_binding(job_env):
         (job_id, e["b"]),
     ).fetchone()[0] == 0
     conn.close()
+
+
+@pytest.mark.parametrize("mutation", ["update", "delete"])
+def test_tenant_job_events_reject_mutation_and_remain_auditable(job_env, mutation):
+    e = job_env
+    conn = init_db(e["path"])
+    job_id, _ = enqueue(
+        conn, e["a"], e["ua"], "event-append-only-" + mutation + "-0001", ["classes"]
+    )
+    event = conn.execute(
+        "SELECT id, detail_json FROM tenant_job_events WHERE job_id=? ORDER BY created_at LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    assert event is not None
+
+    with pytest.raises(sqlite3.IntegrityError, match="tenant job events are append-only"):
+        if mutation == "update":
+            conn.execute(
+                "UPDATE tenant_job_events SET detail_json='{}' WHERE id=?",
+                (event["id"],),
+            )
+        else:
+            conn.execute("DELETE FROM tenant_job_events WHERE id=?", (event["id"],))
+
+    persisted = conn.execute(
+        "SELECT id, detail_json FROM tenant_job_events WHERE id=?", (event["id"],)
+    ).fetchone()
+    assert persisted["id"] == event["id"]
+    assert persisted["detail_json"] == event["detail_json"]
+    conn.close()
