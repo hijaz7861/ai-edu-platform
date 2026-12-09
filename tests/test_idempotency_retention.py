@@ -123,3 +123,62 @@ def test_retention_requires_clean_transaction_and_timezone_aware_cutoff(retentio
     with pytest.raises(ValueError, match="as_of_must_be_timezone_aware_iso8601"):
         purge_expired_idempotency(conn, as_of="2026-11-11T00:00:00")
     conn.close()
+
+
+def test_retention_apply_is_bounded_per_table_and_reports_remaining_rows(retention_env):
+    e = retention_env
+    conn = init_db(e["path"])
+    for index in range(2):
+        conn.execute(
+            """INSERT INTO tenant_leave_request_keys
+               (id, institution_id, idempotency_key_hash, request_hash,
+                leave_request_id, actor_id, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                uuid.uuid4().hex, e["tenant"], (f"{index + 3:064x}"),
+                (f"{index + 4:064x}"), e["leave_request"], "actor-a",
+                "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            """INSERT INTO tenant_attendance_event_keys
+               (id, institution_id, idempotency_key_hash, request_hash,
+                attendance_event_id, actor_id, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                uuid.uuid4().hex, e["tenant"], (f"{index + 5:064x}"),
+                (f"{index + 6:064x}"), e["event_id"], "actor-a",
+                "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00",
+            ),
+        )
+    conn.commit()
+
+    result = purge_expired_idempotency(
+        conn, apply=True, batch_size=1, as_of="2026-11-11T00:00:00+00:00"
+    )
+
+    assert result["batch_size"] == 1
+    assert result["expired_rows"] == {
+        "tenant_leave_request_keys": 3,
+        "tenant_attendance_event_keys": 3,
+    }
+    assert result["deleted_rows"] == {
+        "tenant_leave_request_keys": 1,
+        "tenant_attendance_event_keys": 1,
+    }
+    assert result["remaining_expired_rows"] == {
+        "tenant_leave_request_keys": 2,
+        "tenant_attendance_event_keys": 2,
+    }
+    assert conn.execute("SELECT COUNT(*) FROM leave_requests WHERE id=?", (e["leave_request"],)).fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM attendance_events WHERE id=?", (e["event_id"],)).fetchone()[0] == 1
+    conn.close()
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, 1001, True, 1.5, "10"])
+def test_retention_rejects_unbounded_or_invalid_batch_sizes(retention_env, batch_size):
+    conn = init_db(retention_env["path"])
+    with pytest.raises(ValueError, match="batch_size_must_be_between_1_and_1000"):
+        purge_expired_idempotency(conn, apply=True, batch_size=batch_size)
+    assert conn.in_transaction is False
+    conn.close()
