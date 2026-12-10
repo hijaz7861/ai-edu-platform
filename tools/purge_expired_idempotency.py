@@ -31,7 +31,9 @@ def main(argv=None) -> int:
 
     conn = get_connection(args.db)
     try:
-        result = purge_expired_idempotency(\n            conn, apply=args.apply, batch_size=args.batch_size\n        )
+        result = purge_expired_idempotency(
+            conn, apply=args.apply, batch_size=args.batch_size
+        )
     finally:
         conn.close()
 
