@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, fix/tenant-scoped-query-coverage, feat/school-user-auth]
+    branches: [main, fix/tenant-scoped-query-coverage, feat/school-user-auth, feat/tenant-background-job-boundary]
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
