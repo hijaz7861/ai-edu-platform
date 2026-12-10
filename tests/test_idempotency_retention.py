@@ -182,3 +182,25 @@ def test_retention_rejects_unbounded_or_invalid_batch_sizes(retention_env, batch
         purge_expired_idempotency(conn, apply=True, batch_size=batch_size)
     assert conn.in_transaction is False
     conn.close()
+
+
+def test_retention_cli_passes_explicit_batch_size_without_deleting_by_default(monkeypatch, capsys):
+    from tools import purge_expired_idempotency as cli
+
+    calls = {}
+    class FakeConnection:
+        def close(self):
+            calls["closed"] = True
+
+    def fake_purge(conn, *, apply, batch_size):
+        calls.update({"conn": conn, "apply": apply, "batch_size": batch_size})
+        return {"dry_run": not apply, "batch_size": batch_size}
+
+    monkeypatch.setattr(cli, "get_connection", lambda path: FakeConnection())
+    monkeypatch.setattr(cli, "purge_expired_idempotency", fake_purge)
+
+    assert cli.main(["--batch-size", "7"]) == 0
+    assert calls["apply"] is False
+    assert calls["batch_size"] == 7
+    assert calls["closed"] is True
+    assert '"dry_run": true' in capsys.readouterr().out
