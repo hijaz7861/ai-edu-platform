@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, fix/tenant-scoped-query-coverage, feat/school-user-auth, feat/tenant-background-job-boundary]
+    branches: [main, fix/tenant-scoped-query-coverage, feat/school-user-auth, feat/tenant-background-job-boundary, feat/bounded-idempotency-retention-integrated]
   workflow_dispatch:
 
 permissions:
