@@ -8,6 +8,8 @@ vulnerable installed Pillow dependency or replace pip-audit.
 import ast
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_PATHS = (
@@ -67,3 +69,23 @@ def test_production_code_does_not_import_pillow_imagemath():
         "is affected by CVE-2026-137940: "
         + "; ".join(f"{path}:{line} ({detail})" for path, line, detail in violations)
     )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import PIL.ImageMath",
+        "from PIL import ImageMath",
+        "from PIL.ImageMath import eval",
+        "import importlib\\nimportlib.import_module('PIL.ImageMath')",
+        "__import__('PIL.ImageMath')",
+    ],
+)
+def test_guard_detects_direct_and_dynamic_imagemath_imports(source):
+    violations = _image_math_violations(Path(__file__), ast.parse(source))
+    assert violations
+
+
+def test_guard_allows_supported_pillow_image_apis():
+    source = "from PIL import Image, ImageOps"
+    assert not _image_math_violations(Path(__file__), ast.parse(source))
