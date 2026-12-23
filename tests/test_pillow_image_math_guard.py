@@ -77,7 +77,7 @@ def test_production_code_does_not_import_pillow_imagemath():
         "import PIL.ImageMath",
         "from PIL import ImageMath",
         "from PIL.ImageMath import eval",
-        "import importlib\\nimportlib.import_module('PIL.ImageMath')",
+        "import importlib\nimportlib.import_module('PIL.ImageMath')",
         "__import__('PIL.ImageMath')",
     ],
 )
