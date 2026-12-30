@@ -21,11 +21,19 @@ def main(argv=None) -> int:
         action="store_true",
         help="Delete expired retry-key rows. Without this flag the command is read-only.",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=500,
+        help="Maximum expired rows deleted per table when --apply is supplied (1-1000).",
+    )
     args = parser.parse_args(argv)
 
     conn = get_connection(args.db)
     try:
-        result = purge_expired_idempotency(conn, apply=args.apply)
+        result = purge_expired_idempotency(
+            conn, apply=args.apply, batch_size=args.batch_size
+        )
     finally:
         conn.close()
 

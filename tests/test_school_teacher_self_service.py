@@ -1418,3 +1418,52 @@ def test_production_requires_invitation_instead_of_direct_teacher_password(
     )
     assert admin_route.status_code == 410
     assert admin_route.get_json() == {"error": "teacher_invitation_required"}
+
+
+
+def test_teacher_profile_rechecks_permission_in_read_transaction_after_middleware(
+    teacher_env, monkeypatch
+):
+    """A permission revoked after middleware preflight must deny the profile read."""
+    e = teacher_env
+    client = e["app"].app.test_client()
+    login(client, e["user_a"])
+    original = identity.institution_permissions
+    revoked = False
+
+    def revoke_after_middleware(conn, *, user_id, institution_id):
+        nonlocal revoked
+        permissions = original(
+            conn, user_id=user_id, institution_id=institution_id
+        )
+        if not conn.in_transaction and not revoked:
+            revoked = True
+            revoke_conn = init_db(e["path"])
+            role = revoke_conn.execute(
+                """
+                SELECT r.id
+                FROM role_assignments ra
+                JOIN roles r ON r.id = ra.role_id
+                WHERE ra.user_id = ? AND ra.scope_type = 'institution'
+                  AND ra.scope_id = ? AND r.name = 'Teacher Portal'
+                """,
+                (user_id, institution_id),
+            ).fetchone()
+            assert role is not None
+            revoke_conn.execute(
+                "UPDATE roles SET permissions = '[]' WHERE id = ?",
+                (role["id"],),
+            )
+            revoke_conn.commit()
+            revoke_conn.close()
+            # Return the middleware's pre-revocation permissions. The route
+            # must independently revalidate within its protected read snapshot.
+            return permissions
+        return original(conn, user_id=user_id, institution_id=institution_id)
+
+    monkeypatch.setattr(identity, "institution_permissions", revoke_after_middleware)
+    response = client.get("/api/school/teacher/me")
+
+    assert revoked is True
+    assert response.status_code == 403
+    assert response.get_json() == {"error": "permission_denied"}

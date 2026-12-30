@@ -741,10 +741,25 @@ def school_exam_blueprints():
 
 @app.get("/api/school/teacher/me")
 def school_teacher_me():
-    """Return the minimal profile of the teacher linked to this school identity."""
-    teacher = identity.linked_teacher_for_school_user(
-        get_db(), user_id=session["user_id"], institution_id=session["institution_id"]
-    )
+    """Return the linked teacher profile under a transactional identity/permission snapshot."""
+    conn = get_db()
+    try:
+        with tenant_read_transaction(
+            conn,
+            user_id=session["user_id"],
+            institution_id=session["institution_id"],
+            required_permissions={"view_own_records"},
+        ):
+            teacher = identity.linked_teacher_for_school_user(
+                conn,
+                user_id=session["user_id"],
+                institution_id=session["institution_id"],
+            )
+    except (
+        TenantReadIdentityError, TenantReadPermissionError,
+        TenantReadEntitlementError,
+    ) as exc:
+        return _tenant_read_error_response(exc)
     if teacher is None:
         return err("teacher_identity_required", 403)
     return jsonify({"teacher": teacher})
